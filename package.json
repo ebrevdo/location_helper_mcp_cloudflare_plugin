@@ -1,0 +1,35 @@
+{
+  "name": "location-helper",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node --env-file-if-exists=.env node_modules/cf/bin/cf dev",
+    "build": "node --env-file-if-exists=.env node_modules/cf/bin/cf build",
+    "check": "tsc --noEmit",
+    "test": "npm run build && node --test",
+    "deploy": "node --env-file-if-exists=.env node_modules/cf/bin/cf deploy",
+    "setup:chatgpt": "node --env-file-if-exists=.env scripts/setup-chatgpt.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "jose": "6.2.10",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "2.0.0",
+    "@cloudflare/workers-types": "5.20261214.1",
+    "@types/node": "26.6.12",
+    "cf": "1.1.0",
+    "miniflare": "5.20261210.1",
+    "typescript": "7.0.2",
+    "vite": "npm:@voidzero-dev/vite-plus-core@1.4.0",
+    "vite-plus": "1.4.0"
+  },
+  "overrides": {
+    "vite": "npm:@voidzero-dev/vite-plus-core@1.4.0"
+  },
+  "engines": {
+    "node": "^22.23.0 || ^24.22.0 || ^26.12.0"
+  }
+}
