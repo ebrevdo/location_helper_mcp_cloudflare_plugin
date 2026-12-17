@@ -70,6 +70,8 @@ const nominatimSearchPlace = nominatimResponse.extend({
 
 const noAddress = "No street address was found for those coordinates.";
 const noMatches = "No places matched that name or address.";
+const unexpectedResponse = "The geocoding provider returned an unexpected response.";
+const landmarkCategories = ["amenity", "building", "historic", "leisure", "office", "shop", "tourism"];
 
 export function nominatimEndpoint(value: string, operation: "reverse" | "search" = "reverse"): URL {
   const url = URL.parse(value);
@@ -82,15 +84,12 @@ export function nominatimEndpoint(value: string, operation: "reverse" | "search"
 export function nominatimSearchEndpoint(searchUrl: string | undefined, reverseUrl: string): URL {
   if (searchUrl) return nominatimEndpoint(searchUrl, "search");
   const endpoint = nominatimEndpoint(reverseUrl);
-  if (!/\/reverse\/?$/.test(endpoint.pathname)) {
+  const searchPath = endpoint.pathname.replace(/\/reverse\/?$/, "/search");
+  if (searchPath === endpoint.pathname) {
     throw new GeocodingError("Configure a Nominatim HTTPS search endpoint.");
   }
-  endpoint.pathname = endpoint.pathname.replace(/\/reverse\/?$/, "/search");
+  endpoint.pathname = searchPath;
   return endpoint;
-}
-
-export function isPublicNominatim(url: URL): boolean {
-  return url.hostname.replace(/\.$/, "") === "nominatim.openstreetmap.org";
 }
 
 async function fetchNominatim(url: URL, noResult: string): Promise<unknown> {
@@ -122,17 +121,18 @@ function mappedAddress(
   { latitude, longitude }: Coordinates,
 ): z.infer<typeof mappedAddressSchema> {
   const { address } = result;
-  const category = result.category ?? result.class;
-  const namedPlace = category && ["amenity", "building", "historic", "leisure", "office", "shop", "tourism"].includes(category);
+  const isLandmark = landmarkCategories.includes(result.category ?? result.class ?? "");
+  const street = address?.road ?? address?.pedestrian ?? address?.living_street ??
+    address?.residential ?? address?.footway ?? undefined;
   return {
     fullAddress,
     houseNumber: address?.house_number ?? undefined,
-    street: address?.road ?? address?.pedestrian ?? address?.living_street ?? address?.residential ?? address?.footway ?? undefined,
+    street,
     city: address?.city ?? address?.town ?? address?.village ?? address?.municipality ?? undefined,
     state: address?.state ?? undefined,
     postalCode: address?.postcode ?? undefined,
     country: address?.country ?? undefined,
-    landmark: namedPlace ? result.name ?? result.namedetails?.name ?? undefined : undefined,
+    landmark: isLandmark ? result.name ?? result.namedetails?.name ?? undefined : undefined,
     mapUrl: `https://www.openstreetmap.org/?mlat=${latitude}&mlon=${longitude}#map=18/${latitude}/${longitude}`,
   };
 }
@@ -142,7 +142,7 @@ export async function reverseGeocode(url: URL, coordinates: Coordinates): Promis
   url.searchParams.set("lon", String(coordinates.longitude));
   url.searchParams.set("zoom", "18");
   const parsed = nominatimResponse.safeParse(await fetchNominatim(url, noAddress));
-  if (!parsed.success) throw new GeocodingError("The geocoding provider returned an unexpected response.");
+  if (!parsed.success) throw new GeocodingError(unexpectedResponse);
   const result = parsed.data;
   if (result.error || !result.display_name) throw new GeocodingError(noAddress);
   const address = mappedAddress(result.display_name, result, coordinates);
@@ -159,7 +159,7 @@ export async function forwardGeocode(url: URL, query: string): Promise<z.infer<t
   url.searchParams.set("q", query);
   url.searchParams.set("limit", String(searchLimit));
   const payload = await fetchNominatim(url, noMatches);
-  if (!Array.isArray(payload)) throw new GeocodingError("The geocoding provider returned an unexpected response.");
+  if (!Array.isArray(payload)) throw new GeocodingError(unexpectedResponse);
   if (payload.length === 0) throw new GeocodingError(noMatches);
 
   const matches = payload.slice(0, searchLimit).flatMap(place => {

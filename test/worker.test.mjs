@@ -20,6 +20,16 @@ const landmark = {
 };
 const nominatimUrl = "https://test-nominatim.example.test";
 const publicNominatimUrl = "https://nominatim.openstreetmap.org";
+const bindingOverrides = {
+  nominatim: {},
+  "public-nominatim": {
+    NOMINATIM_REVERSE_URL: publicNominatimUrl + "/reverse",
+    PUBLIC_CACHE_POINTS: JSON.stringify([coordinates]),
+  },
+  unconfigured: { NOMINATIM_REVERSE_URL: "" },
+  forward: {},
+  "search-configured": { NOMINATIM_SEARCH_URL: nominatimUrl + "/geocoding/search" },
+};
 
 let worker;
 let keyPair;
@@ -72,29 +82,23 @@ before(async () => {
       assert.equal(url.pathname, "/reverse");
       assert.equal(url.searchParams.get("lat"), String(coordinates.latitude));
       assert.equal(url.searchParams.get("lon"), String(coordinates.longitude));
-      if (overrideResponse) return Response.json(overrideResponse);
-      return Response.json(landmark);
+      return Response.json(overrideResponse ?? landmark);
     },
     bindings: {
       ACCESS_ISSUER: issuer,
       ACCESS_AUDIENCE: audience,
       ACCESS_OWNER_EMAIL: owner,
       NOMINATIM_REVERSE_URL: nominatimUrl + "/reverse",
+      NOMINATIM_SEARCH_URL: "",
       PUBLIC_CACHE_POINTS: "[]",
     },
   };
 
   worker = new Miniflare(convertV4MiniflareOptions({
-    workers: ["nominatim", "public-nominatim", "unconfigured", "forward", "search-configured"].map(name => ({
+    workers: Object.entries(bindingOverrides).map(([name, overrides]) => ({
       ...common,
       name,
-      bindings: {
-        ...common.bindings,
-        NOMINATIM_REVERSE_URL: name === "public-nominatim" ? publicNominatimUrl + "/reverse"
-          : name === "unconfigured" ? "" : common.bindings.NOMINATIM_REVERSE_URL,
-        NOMINATIM_SEARCH_URL: name === "search-configured" ? nominatimUrl + "/geocoding/search" : "",
-        PUBLIC_CACHE_POINTS: name === "public-nominatim" ? JSON.stringify([coordinates]) : "[]",
-      },
+      bindings: { ...common.bindings, ...overrides },
     })),
   }));
   await worker.ready;
@@ -102,7 +106,7 @@ before(async () => {
 
 after(async () => worker?.dispose());
 
-async function connect(name = "nominatim") {
+async function connect(testContext, name = "nominatim") {
   const client = new Client({ name: "location-helper-tests", version: "1.0.0" });
   const fetcher = await worker.getWorker(name);
   const transport = new StreamableHTTPClientTransport(new URL("https://worker.test/mcp"), {
@@ -113,20 +117,27 @@ async function connect(name = "nominatim") {
       return response;
     },
   });
+  testContext.after(() => client.close());
   await client.connect(transport);
   return client;
 }
 
 test("rejects missing, forged, expired, wrong-issuer, wrong-audience and wrong-owner assertions", async () => {
-  const request = await worker.getWorker("nominatim");
-  for (const assertion of [undefined, "not-a-jwt", await sign(owner, { expiry: "-1s" }),
+  const fetcher = await worker.getWorker("nominatim");
+  const assertions = [
+    undefined,
+    "not-a-jwt",
+    await sign(owner, { expiry: "-1s" }),
     await sign(owner, { issuer: "https://another.cloudflareaccess.com" }),
-    await sign(owner, { audience: "another-app" }), await sign("other@example.test")]) {
+    await sign(owner, { audience: "another-app" }),
+    await sign("other@example.test"),
+  ];
+  for (const assertion of assertions) {
     const headers = assertion ? { "Cf-Access-Jwt-Assertion": assertion } : {};
-    const response = await request.fetch("https://worker.test/mcp", { method: "POST", headers });
+    const response = await fetcher.fetch("https://worker.test/mcp", { method: "POST", headers });
     assert.equal(response.status, 403);
   }
-  const response = await request.fetch("https://worker.test/mcp", { headers: {
+  const response = await fetcher.fetch("https://worker.test/mcp", { headers: {
     "Cf-Access-Jwt-Assertion": token,
     Origin: "https://untrusted.example.test",
   } });
@@ -134,111 +145,90 @@ test("rejects missing, forged, expired, wrong-issuer, wrong-audience and wrong-o
   assert.equal(upstreamLookups, 0);
 });
 
-test("lists the read-only tools and rejects invalid inputs before any upstream lookup", async () => {
-  const client = await connect();
-  try {
-    const { tools } = await client.listTools();
-    assert.deepEqual(tools.map(tool => tool.name).sort(), ["forward_geocode", "reverse_geocode"]);
-    assert.ok(tools.every(tool => tool.annotations.readOnlyHint));
-    const invalid = await client.callTool({
-      name: "reverse_geocode", arguments: { ...coordinates, latitude: 91 },
-    });
-    assert.equal(invalid.isError, true);
-    for (const query of ["  ", "x".repeat(257)]) {
-      const invalidQuery = await client.callTool({ name: "forward_geocode", arguments: { query } });
-      assert.equal(invalidQuery.isError, true);
-    }
-    assert.equal(upstreamLookups, 0);
-  } finally {
-    await client.close();
+const callReverse = (client, point = coordinates) => client.callTool({ name: "reverse_geocode", arguments: point });
+const callForward = (client, query) => client.callTool({ name: "forward_geocode", arguments: { query } });
+
+test("lists the read-only tools and rejects invalid inputs before any upstream lookup", async t => {
+  const client = await connect(t);
+  const { tools } = await client.listTools();
+  assert.deepEqual(tools.map(tool => tool.name).sort(), ["forward_geocode", "reverse_geocode"]);
+  assert.ok(tools.every(tool => tool.annotations.readOnlyHint));
+
+  const invalidCoordinates = await callReverse(client, { ...coordinates, latitude: 91 });
+  assert.equal(invalidCoordinates.isError, true);
+  for (const query of ["  ", "x".repeat(257)]) {
+    const invalidQuery = await callForward(client, query);
+    assert.equal(invalidQuery.isError, true);
   }
+  assert.equal(upstreamLookups, 0);
 });
 
-const callTool = client => client.callTool({ name: "reverse_geocode", arguments: coordinates });
-const callForward = (client, query = searchQuery) => client.callTool({ name: "forward_geocode", arguments: { query } });
+test("returns structured landmark data", async t => {
+  const client = await connect(t);
+  const lookupsBefore = upstreamLookups;
+  const result = await callReverse(client);
+  assert.ok(!result.isError, JSON.stringify(result));
+  const address = result.structuredContent;
+  assert.equal(address.fullAddress, "350 Fifth Avenue, New York");
+  assert.equal(address.houseNumber, "350");
+  assert.equal(address.landmark, "Empire State Building");
+  assert.equal(address.postalCode, undefined);
+  assert.equal(address.attribution[0].name, "© OpenStreetMap contributors");
+  assert.match(address.mapUrl, /mlat=40\.7484&mlon=-73\.9857/);
 
-test("returns structured landmark data", async () => {
-  const client = await connect();
-  const count = upstreamLookups;
-  try {
-    const success = await callTool(client);
-    assert.ok(!success.isError, JSON.stringify(success));
-    assert.equal(success.structuredContent.fullAddress, "350 Fifth Avenue, New York");
-    assert.equal(success.structuredContent.houseNumber, "350");
-    assert.equal(success.structuredContent.landmark, "Empire State Building");
-    assert.equal(success.structuredContent.postalCode, undefined);
-    assert.equal(success.structuredContent.attribution[0].name, "© OpenStreetMap contributors");
-    assert.match(success.structuredContent.mapUrl, /mlat=40\.7484&mlon=-73\.9857/);
-
-    overrideResponse = { display_name: "New York, United States", address: { city: "New York" } };
-    const missingStreet = await callTool(client);
-    assert.equal(missingStreet.isError, true);
-    assert.match(missingStreet.content[0].text, /No street address/);
-    assert.equal(upstreamLookups, count + 2);
-  } finally {
+  t.after(() => {
     overrideResponse = undefined;
-    await client.close();
-  }
+  });
+  overrideResponse = { display_name: "New York, United States", address: { city: "New York" } };
+  const missingStreet = await callReverse(client);
+  assert.equal(missingStreet.isError, true);
+  assert.match(missingStreet.content[0].text, /No street address/);
+  assert.equal(upstreamLookups, lookupsBefore + 2);
 });
 
-test("reports an unconfigured backend without sending a lookup", async () => {
-  const client = await connect("unconfigured");
-  const count = upstreamLookups;
-  try {
-    const result = await callTool(client);
-    assert.equal(result.isError, true);
-    assert.match(result.content[0].text, /Configure a Nominatim HTTPS reverse endpoint/);
-    assert.equal(upstreamLookups, count);
-  } finally {
-    await client.close();
-  }
+test("reports an unconfigured backend without sending a lookup", async t => {
+  const client = await connect(t, "unconfigured");
+  const lookupsBefore = upstreamLookups;
+  const result = await callReverse(client);
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /Configure a Nominatim HTTPS reverse endpoint/);
+  assert.equal(upstreamLookups, lookupsBefore);
 });
 
-test("returns ordered forward matches, including places with no street, and skips invalid coordinates", async () => {
-  const client = await connect("forward");
-  try {
-    const result = await callForward(client, `  ${searchQuery}  `);
-    assert.ok(!result.isError, JSON.stringify(result));
-    assert.equal(lastSearchPath, "/search");
-    const { matches, attribution } = result.structuredContent;
-    assert.equal(matches.length, 2);
-    assert.equal(matches[0].landmark, "Empire State Building");
-    assert.equal(matches[0].latitude, coordinates.latitude);
-    assert.equal(matches[0].longitude, coordinates.longitude);
-    assert.match(matches[0].mapUrl, /mlat=40\.7484&mlon=-73\.9857/);
-    assert.equal(matches[1].city, "New York");
-    assert.equal(matches[1].street, undefined);
-    assert.equal(attribution[0].name, "© OpenStreetMap contributors");
-  } finally {
-    await client.close();
-  }
+test("returns ordered forward matches, including places with no street, and skips invalid coordinates", async t => {
+  const client = await connect(t, "forward");
+  const result = await callForward(client, `  ${searchQuery}  `);
+  assert.ok(!result.isError, JSON.stringify(result));
+  assert.equal(lastSearchPath, "/search");
+  const { matches, attribution } = result.structuredContent;
+  assert.equal(matches.length, 2);
+  assert.equal(matches[0].landmark, "Empire State Building");
+  assert.equal(matches[0].latitude, coordinates.latitude);
+  assert.equal(matches[0].longitude, coordinates.longitude);
+  assert.match(matches[0].mapUrl, /mlat=40\.7484&mlon=-73\.9857/);
+  assert.equal(matches[1].city, "New York");
+  assert.equal(matches[1].street, undefined);
+  assert.equal(attribution[0].name, "© OpenStreetMap contributors");
 });
 
-test("uses the configured search endpoint and reports no matches", async () => {
-  const client = await connect("search-configured");
-  try {
-    const result = await callForward(client, "Unmatched place");
-    assert.equal(lastSearchPath, "/geocoding/search");
-    assert.equal(result.isError, true);
-    assert.match(result.content[0].text, /No places matched/);
-  } finally {
-    await client.close();
-  }
+test("uses the configured search endpoint and reports no matches", async t => {
+  const client = await connect(t, "search-configured");
+  const result = await callForward(client, "Unmatched place");
+  assert.equal(lastSearchPath, "/geocoding/search");
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /No places matched/);
 });
 
-test("uses the public instance without credentials, reuses allowed cached points", async () => {
-  const client = await connect("public-nominatim");
-  const count = upstreamLookups;
-  try {
-    const { tools } = await client.listTools();
-    const reverse = tools.find(tool => tool.name === "reverse_geocode");
-    const forward = tools.find(tool => tool.name === "forward_geocode");
-    const result = await callTool(client);
-    assert.ok(!result.isError, JSON.stringify(result));
-    assert.equal(result.structuredContent.street, "Fifth Avenue");
-    await setTimeout(50);
-    assert.equal((await callTool(client)).structuredContent.street, "Fifth Avenue");
-  } finally {
-    await client.close();
-  }
+test("uses the public instance without credentials and reuses allowed cached points", async t => {
+  const client = await connect(t, "public-nominatim");
+  const lookupsBefore = upstreamLookups;
+  const result = await callReverse(client);
+  assert.ok(!result.isError, JSON.stringify(result));
+  assert.equal(result.structuredContent.street, "Fifth Avenue");
+
+  // The cache write runs in waitUntil and can finish after the response.
+  await setTimeout(50);
+  const cached = await callReverse(client);
+  assert.equal(cached.structuredContent.street, "Fifth Avenue");
+  assert.equal(upstreamLookups, lookupsBefore + 1);
 });

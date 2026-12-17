@@ -8,7 +8,6 @@ import {
   coordinatesSchema,
   forwardGeocode,
   GeocodingError,
-  isPublicNominatim,
   nominatimEndpoint,
   nominatimSearchEndpoint,
   reverseGeocode,
@@ -31,8 +30,8 @@ interface Env {
 
 async function isOwner(request: Request, env: Env): Promise<boolean> {
   const assertion = request.headers.get("Cf-Access-Jwt-Assertion");
-  const issuer = env.ACCESS_ISSUER;
-  if (!assertion || !env.ACCESS_AUDIENCE || !env.ACCESS_OWNER_EMAIL ||
+  const { ACCESS_ISSUER: issuer, ACCESS_AUDIENCE: audience, ACCESS_OWNER_EMAIL: ownerEmail } = env;
+  if (!assertion || !audience || !ownerEmail ||
       !/^https:\/\/[a-z0-9-]+\.cloudflareaccess\.com$/.test(issuer)) {
     return false;
   }
@@ -42,10 +41,10 @@ async function isOwner(request: Request, env: Env): Promise<boolean> {
     const { payload } = await jwtVerify(assertion, jwks, {
       algorithms: ["RS256"],
       issuer,
-      audience: env.ACCESS_AUDIENCE,
+      audience,
       requiredClaims: ["exp", "sub", "email"],
     });
-    return typeof payload.email === "string" && payload.email.toLowerCase() === env.ACCESS_OWNER_EMAIL.toLowerCase();
+    return typeof payload.email === "string" && payload.email.toLowerCase() === ownerEmail.toLowerCase();
   } catch {
     return false;
   }
@@ -75,23 +74,20 @@ async function publicCacheKey(
   return new Request(key);
 }
 
-// async function takeLookup(env: Env, endpoint: URL): Promise<void> {
-//   const retryAfter = await env.LOOKUP_RATE_LIMITER.getByName("global").take(isPublicNominatim(endpoint));
-//   if (retryAfter > 0) {
-//     throw new GeocodingError(`The lookup limit was reached. Try again in ${retryAfter} ${retryAfter === 1 ? "second" : "seconds"}.`);
-//   }
-// }
-
-async function reverseLookup(requestUrl: string, env: Env, ctx: ExecutionContext, coordinates: Coordinates): Promise<Address> {
+async function reverseLookup(
+  requestUrl: string,
+  env: Env,
+  ctx: ExecutionContext,
+  coordinates: Coordinates,
+): Promise<Address> {
   const endpoint = nominatimEndpoint(env.NOMINATIM_REVERSE_URL);
   const cacheKey = await publicCacheKey(requestUrl, env, endpoint, coordinates);
   if (cacheKey) {
     const saved = await caches.default.match(cacheKey).catch(() => undefined);
-    const result = addressSchema.safeParse(saved && await saved.json().catch(() => undefined));
+    const result = addressSchema.safeParse(await saved?.json().catch(() => undefined));
     if (result.success) return result.data;
   }
 
-  // await takeLookup(env, endpoint);
   const address = await reverseGeocode(endpoint, coordinates);
   if (cacheKey) {
     const entry = Response.json(address, { headers: { "Cache-Control": "public, max-age=300" } });
@@ -112,8 +108,6 @@ async function toolResult(lookup: () => Promise<Record<string, unknown>>): Promi
 
 function createServer(requestUrl: string, env: Env, ctx: ExecutionContext): McpServer {
   const server = new McpServer({ name: "Location Helper", version: "0.1.0" });
-  const endpoint = URL.parse(env.NOMINATIM_REVERSE_URL);
-  const searchEndpoint = URL.parse(env.NOMINATIM_SEARCH_URL || env.NOMINATIM_REVERSE_URL);
   const annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
   server.registerTool("reverse_geocode", {
     title: "Reverse geocode",
@@ -131,7 +125,6 @@ function createServer(requestUrl: string, env: Env, ctx: ExecutionContext): McpS
     annotations,
   }, ({ query }) => toolResult(async () => {
     const endpoint = nominatimSearchEndpoint(env.NOMINATIM_SEARCH_URL, env.NOMINATIM_REVERSE_URL);
-    // await takeLookup(env, endpoint);
     return forwardGeocode(endpoint, query);
   }));
   return server;
