@@ -32,7 +32,11 @@ cf-login:
 deploy: verify
     npm run deploy
 
-# Verify the live OAuth configuration and print ChatGPT setup settings.
+# Set and verify the configured Access app's 30-day session and 100-year OAuth grant.
+setup-access:
+    npm run setup:access
+
+# Configure Access sessions and print ChatGPT setup instructions. Passing a URL checks discovery only.
 setup-chatgpt endpoint="":
     npm run setup:chatgpt {{ if endpoint == "" { "" } else { "-- " + quote(endpoint) } }}
 

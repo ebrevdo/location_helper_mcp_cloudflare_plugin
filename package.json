@@ -9,6 +9,7 @@
     "check": "tsc --noEmit",
     "test": "npm run build && node --test",
     "deploy": "node --env-file-if-exists=.env node_modules/cf/bin/cf deploy",
+    "setup:access": "node --env-file-if-exists=.env scripts/setup-access.mjs",
     "setup:chatgpt": "node --env-file-if-exists=.env scripts/setup-chatgpt.mjs"
   },
   "dependencies": {

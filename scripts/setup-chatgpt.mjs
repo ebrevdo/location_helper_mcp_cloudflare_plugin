@@ -1,3 +1,5 @@
+import { setupAccess } from "./setup-access.mjs";
+
 const pluginsUrl = "https://chatgpt.com/plugins";
 const timeoutMs = 10_000;
 
@@ -67,7 +69,8 @@ async function verifyConnection(endpoint) {
 }
 
 const [input, ...extra] = process.argv.slice(2);
-const usage = "Usage: npm run setup:chatgpt [-- https://your-worker.workers.dev/mcp]";
+const usage = `Usage: npm run setup:chatgpt [-- https://your-worker.workers.dev/mcp]
+With no URL, configure Cloudflare Access sessions after discovery. An explicit URL checks discovery only.`;
 if (input === "--help") {
   console.log(usage);
 } else {
@@ -76,6 +79,7 @@ if (input === "--help") {
     if (!value || extra.length > 0) throw new Error(usage);
     const endpoint = parseHttpsUrl(value, "MCP endpoint");
     await verifyConnection(endpoint);
+    console.log(input ? "Discovery only. Cloudflare Access settings are unchanged." : setupAccess());
 
     console.log(`Verified OAuth discovery. The server advertises PKCE S256 and dynamic client registration.
 
